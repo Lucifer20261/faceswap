@@ -65,7 +65,7 @@ class ModelManager(private val dir: File) {
     fun isReady(): Boolean =
         file(Models.INSWAPPER).length() > Models.minSize(Models.INSWAPPER) &&
             file(Models.ARCFACE).length() > Models.minSize(Models.ARCFACE) &&
-            file(Models.EMAP).length() == 512 * 512 * 4
+            file(Models.EMAP).length() == (512L * 512L * 4L)
 
     suspend fun ensureAll(onProgress: (String, Float) -> Unit) = withContext(Dispatchers.IO) {
         dir.mkdirs()
@@ -184,7 +184,8 @@ object EmapExtractor {
             if (f == 5 && wire == 2) {
                 val tLen = readVarint(raf)
                 val start = raf.filePointer
-                parseTensor(raf, start, tLen)?.let { last = it }
+                val parsed = parseTensor(raf, start, tLen)
+                if (parsed != null) last = parsed
                 raf.seek(start + tLen)
             } else {
                 skip(raf, wire)
@@ -205,26 +206,26 @@ object EmapExtractor {
             val tag = readVarint(raf)
             val f = (tag ushr 3).toInt()
             val wire = (tag and 7).toInt()
-            when {
-                f == 1 && wire == 0 -> dims.add(readVarint(raf))
-                f == 1 && wire == 2 -> {
-                    val packedEnd = raf.filePointer + readVarint(raf)
-                    while (raf.filePointer < packedEnd) dims.add(readVarint(raf))
+            if (f == 1 && wire == 0) {
+                dims.add(readVarint(raf))
+            } else if (f == 1 && wire == 2) {
+                val packedEnd = raf.filePointer + readVarint(raf)
+                while (raf.filePointer < packedEnd) dims.add(readVarint(raf))
+            } else if (f == 2 && wire == 0) {
+                dtype = readVarint(raf)
+            } else if ((f == 4 || f == 9) && wire == 2) {
+                val dl = readVarint(raf)
+                if (dims.size == 2 && dims[0] == SIDE.toLong() && dims[1] == SIDE.toLong() && dtype == 1L) {
+                    dataOff = raf.filePointer
+                    dataLen = dl
                 }
-                f == 2 && wire == 0 -> dtype = readVarint(raf)
-                (f == 4 || f == 9) && wire == 2 -> {
-                    val dl = readVarint(raf)
-                    if (dims.size == 2 && dims[0] == SIDE.toLong() && dims[1] == SIDE.toLong() && dtype == 1L) {
-                        dataOff = raf.filePointer
-                        dataLen = dl
-                    }
-                    raf.seek(raf.filePointer + dl)
-                }
-                else -> skip(raf, wire)
+                raf.seek(raf.filePointer + dl)
+            } else {
+                skip(raf, wire)
             }
         }
 
-        if (dataOff < 0 || dataLen < SIDE * SIDE * 4) return null
+        if (dataOff < 0L || dataLen < (SIDE * SIDE * 4).toLong()) return null
         val bytes = ByteArray(SIDE * SIDE * 4)
         raf.seek(dataOff)
         raf.readFully(bytes)
@@ -262,12 +263,20 @@ object Align {
         val c = sin(theta) * scale
         val d = cos(theta) * scale
 
-        var scx = 0f; var scy = 0f; var dcx = 0f; var dcy = 0f
+        var scx = 0f
+        var scy = 0f
+        var dcx = 0f
+        var dcy = 0f
         for (i in 0 until 5) {
-            scx += src[2 * i]; scy += src[2 * i + 1]
-            dcx += dst[2 * i]; dcy += dst[2 * i + 1]
+            scx += src[2 * i]
+            scy += src[2 * i + 1]
+            dcx += dst[2 * i]
+            dcy += dst[2 * i + 1]
         }
-        scx /= 5f; scy /= 5f; dcx /= 5f; dcy /= 5f
+        scx /= 5f
+        scy /= 5f
+        dcx /= 5f
+        dcy /= 5f
 
         val tx = dcx - (a * scx + b * scy)
         val ty = dcy - (c * scx + d * scy)
@@ -354,33 +363,36 @@ class FaceEngine(private val modelsDir: File) : AutoCloseable {
 
     private fun resolveInputs() {
         val names = swapper.inputNames.toList()
-        var src = names.firstOrNull { it.contains("source", true) || it.contains("latent", true) }
-        var tgt = names.firstOrNull { it.contains("target", true) || it.contains("image", true) }
+        var foundSource: String? = names.firstOrNull { it.contains("source", true) || it.contains("latent", true) }
+        var foundTarget: String? = names.firstOrNull { it.contains("target", true) || it.contains("image", true) }
 
-        if (src == null || tgt == null) {
+        if (foundSource == null || foundTarget == null) {
             try {
                 for ((name, node) in swapper.inputInfo) {
                     val shape = (node.info as? TensorInfo)?.shape
                     val last = shape?.lastOrNull() ?: 0L
-                    when (last) {
-                        512L, 112L -> src = name
-                        128L -> tgt = name
+                    if (last == 512L || last == 112L) {
+                        foundSource = name
+                    } else if (last == 128L) {
+                        foundTarget = name
                     }
                 }
             } catch (_: Throwable) {
             }
         }
-        if (src == null) src = names.getOrNull(0) ?: error("Swapper has no inputs")
-        if (tgt == null) tgt = names.getOrNull(1) ?: names[0]
+
+        val src: String = foundSource ?: names.getOrNull(0) ?: error("Swapper has no inputs")
+        val tgt: String = foundTarget ?: names.getOrNull(1) ?: src
         sourceInput = src
         targetInput = tgt
 
-        val srcShape = try {
-            (swapper.inputInfo[src]?.info as? TensorInfo)?.shape
+        var lastDim = 0L
+        try {
+            val shape = (swapper.inputInfo[src]?.info as? TensorInfo)?.shape
+            if (shape != null) lastDim = shape.lastOrNull() ?: 0L
         } catch (_: Throwable) {
-            null
         }
-        sourceIsImage = srcShape?.lastOrNull() == 112L || srcShape?.lastOrNull() == 128L
+        sourceIsImage = lastDim == 112L || lastDim == 128L
         sourceDims = if (sourceIsImage) longArrayOf(1, 3, 112, 112) else longArrayOf(1, 512)
     }
 
@@ -444,7 +456,7 @@ class FaceEngine(private val modelsDir: File) : AutoCloseable {
         }
 
         val canvas = Canvas(frame)
-        val minPx = (frame.width * 0.045f)
+        val minPx = frame.width * 0.045f
 
         for (face in chosen) {
             if (face.boundingBox.width() < minPx) continue
@@ -452,7 +464,12 @@ class FaceEngine(private val modelsDir: File) : AutoCloseable {
             val m = Align.similarity(kps, Align.TEMPLATE_128) ?: continue
             val crop = Align.crop(frame, kps, Align.TEMPLATE_128, 128) ?: continue
 
-            val swapped = swap(crop) ?: run { crop.recycle(); continue }
+            val swapped = swap(crop)
+            if (swapped == null) {
+                crop.recycle()
+                continue
+            }
+
             if (colorMatch) matchColors(swapped, crop)
             applyMask(swapped)
 
@@ -495,60 +512,74 @@ class FaceEngine(private val modelsDir: File) : AutoCloseable {
         val px = IntArray(128 * 128)
         face.getPixels(px, 0, 128, 0, 0, 128, 128)
 
-        val gains = FloatArray(3)
-        val biases = FloatArray(3)
-        for (c in 0 until 3) {
-            val gain = (b[c + 3] / a[c + 3].coerceAtLeast(1f)).coerceIn(0.65f, 1.55f)
-            gains[c] = gain
-            biases[c] = b[c] - gain * a[c]
-        }
+        val gainR = (b[3] / a[3].coerceAtLeast(1f)).coerceIn(0.65f, 1.55f)
+        val gainG = (b[4] / a[4].coerceAtLeast(1f)).coerceIn(0.65f, 1.55f)
+        val gainB = (b[5] / a[5].coerceAtLeast(1f)).coerceIn(0.65f, 1.55f)
+        val biasR = b[0] - gainR * a[0]
+        val biasG = b[1] - gainG * a[1]
+        val biasB = b[2] - gainB * a[2]
 
-        for (i in px.indices) {
+        var i = 0
+        while (i < px.size) {
             val col = px[i]
-            val r = ((((col shr 16) and 0xFF) * gains[0]) + biases[0]).toInt().coerceIn(0, 255)
-            val g = ((((col shr 8) and 0xFF) * gains[1]) + biases[1]).toInt().coerceIn(0, 255)
-            val bl = (((col and 0xFF) * gains[2]) + biases[2]).toInt().coerceIn(0, 255)
+            val r = ((((col shr 16) and 0xFF) * gainR) + biasR).toInt().coerceIn(0, 255)
+            val g = ((((col shr 8) and 0xFF) * gainG) + biasG).toInt().coerceIn(0, 255)
+            val bl = (((col and 0xFF) * gainB) + biasB).toInt().coerceIn(0, 255)
             px[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or bl
+            i++
         }
         face.setPixels(px, 0, 128, 0, 0, 128, 128)
     }
 
     private fun stats(b: Bitmap): FloatArray {
-        val out = FloatArray(6)
-        var count = 0
+        var sumR = 0f
+        var sumG = 0f
+        var sumB = 0f
+        var n = 0
         var y = 26
         while (y < 102) {
             var x = 26
             while (x < 102) {
                 val c = b.getPixel(x, y)
-                out[0] += (c shr 16) and 0xFF
-                out[1] += (c shr 8) and 0xFF
-                out[2] += c and 0xFF
-                count++
+                sumR += ((c shr 16) and 0xFF).toFloat()
+                sumG += ((c shr 8) and 0xFF).toFloat()
+                sumB += (c and 0xFF).toFloat()
+                n++
                 x += 3
             }
             y += 3
         }
-        if (count == 0) return out
-        for (i in 0 until 3) out[i] /= count
+        if (n == 0) return floatArrayOf(0f, 0f, 0f, 1f, 1f, 1f)
 
+        val meanR = sumR / n
+        val meanG = sumG / n
+        val meanB = sumB / n
+
+        var varR = 0f
+        var varG = 0f
+        var varB = 0f
         y = 26
         while (y < 102) {
             var x = 26
             while (x < 102) {
                 val c = b.getPixel(x, y)
-                val dr = ((c shr 16) and 0xFF) - out[0]
-                val dg = ((c shr 8) and 0xFF) - out[1]
-                val db = (c and 0xFF) - out[2]
-                out[3] += dr * dr
-                out[4] += dg * dg
-                out[5] += db * db
+                val dr = ((c shr 16) and 0xFF) - meanR
+                val dg = ((c shr 8) and 0xFF) - meanG
+                val db = (c and 0xFF) - meanB
+                varR += dr * dr
+                varG += dg * dg
+                varB += db * db
                 x += 3
             }
             y += 3
         }
-        for (i in 3 until 6) out[i] = kotlin.math.sqrt(out[i] / count).coerceAtLeast(1f)
-        return out
+
+        return floatArrayOf(
+            meanR, meanG, meanB,
+            kotlin.math.sqrt(varR / n).coerceAtLeast(1f),
+            kotlin.math.sqrt(varG / n).coerceAtLeast(1f),
+            kotlin.math.sqrt(varB / n).coerceAtLeast(1f)
+        )
     }
 
     private fun toBlob(bitmap: Bitmap, size: Int, scale: Float, bias: Float): FloatArray {
@@ -556,11 +587,13 @@ class FaceEngine(private val modelsDir: File) : AutoCloseable {
         bitmap.getPixels(px, 0, size, 0, 0, size, size)
         val plane = size * size
         val out = FloatArray(3 * plane)
-        for (i in px.indices) {
+        var i = 0
+        while (i < px.size) {
             val c = px[i]
             out[i] = (((c shr 16) and 0xFF) * scale) + bias
             out[plane + i] = (((c shr 8) and 0xFF) * scale) + bias
-            out[2 * plane + i] = ((c and 0xFF) * scale) + bias
+            out[(2 * plane) + i] = ((c and 0xFF) * scale) + bias
+            i++
         }
         return out
     }
@@ -568,11 +601,13 @@ class FaceEngine(private val modelsDir: File) : AutoCloseable {
     private fun fromNchw(data: FloatArray, size: Int): Bitmap {
         val plane = size * size
         val px = IntArray(plane)
-        for (i in 0 until plane) {
+        var i = 0
+        while (i < plane) {
             val r = (data[i] * 255f).toInt().coerceIn(0, 255)
             val g = (data[plane + i] * 255f).toInt().coerceIn(0, 255)
-            val b = (data[2 * plane + i] * 255f).toInt().coerceIn(0, 255)
+            val b = (data[(2 * plane) + i] * 255f).toInt().coerceIn(0, 255)
             px[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            i++
         }
         val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         out.setPixels(px, 0, size, 0, 0, size, size)

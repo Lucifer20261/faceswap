@@ -13,7 +13,7 @@ import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
-import android.graphics.PixelFormat
+import android.graphics.ImageFormat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -64,7 +64,7 @@ class VideoFaceSwapper(private val context: Context, private val engine: FaceEng
             val outH = ((srcH.toLong() * outW / srcW).toInt() / 2) * 2
             val scale = outW.toFloat() / srcW
 
-            val readerLocal = ImageReader.newInstance(srcW, srcH, PixelFormat.PRIVATE, 3)
+            val readerLocal = ImageReader.newInstance(srcW, srcH, ImageFormat.PRIVATE, 3)
             reader = readerLocal
 
             val dec = MediaCodec.createDecoderByType(mime)

@@ -1,10 +1,14 @@
 package ai.venice.faceswap
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.util.Size
-import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -28,7 +32,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -37,9 +40,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -54,8 +57,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -63,12 +67,9 @@ import java.io.File
 private val Purple = Color(0xFF7C5CFF)
 private val Panel = Color(0xFF1A2030)
 
-private enum class Phase { Idle, Working, Done }
-
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(primary = Purple)) {
                 Box(Modifier.fillMaxSize().background(Color(0xFF0D1220))) { Screen() }
@@ -104,6 +105,28 @@ private suspend fun loadVideoThumb(context: android.content.Context, uri: Uri): 
         }
     }
 
+private suspend fun videoDuration(context: android.content.Context, uri: Uri): Long =
+    withContext(Dispatchers.IO) {
+        val r = MediaMetadataRetriever()
+        try {
+            r.setDataSource(context, uri)
+            r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+        } catch (_: Throwable) {
+            0L
+        } finally {
+            runCatching { r.release() }
+        }
+    }
+
+private fun formatDuration(ms: Long): String {
+    if (ms <= 0) return "unknown length"
+    val total = ms / 1000
+    val h = total / 3600
+    val m = (total % 3600) / 60
+    val s = total % 60
+    return if (h > 0) "${h}h ${m}m" else if (m > 0) "${m}m ${s}s" else "${s}s"
+}
+
 @Composable
 private fun Screen() {
     val context = LocalContext.current
@@ -114,22 +137,21 @@ private fun Screen() {
 
     var ready by remember { mutableStateOf(manager.isReady()) }
     var downloadPct by remember { mutableStateOf(-1f) }
-    var engine by remember { mutableStateOf<FaceEngine?>(null) }
-    var phase by remember { mutableStateOf(Phase.Idle) }
-    var progress by remember { mutableStateOf(0f) }
-    var status by remember { mutableStateOf("") }
-    var error by remember { mutableStateOf<String?>(null) }
     var sourceBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var videoUri by remember { mutableStateOf<Uri?>(null) }
     var videoThumb by remember { mutableStateOf<Bitmap?>(null) }
-    var resultUri by remember { mutableStateOf<Uri?>(null) }
-    var resultThumb by remember { mutableStateOf<Bitmap?>(null) }
+    var videoMs by remember { mutableLongStateOf(0L) }
     var swapAll by remember { mutableStateOf(true) }
     var colorMatch by remember { mutableStateOf(true) }
     var maxWidth by remember { mutableIntStateOf(1280) }
-    var job by remember { mutableStateOf<Job?>(null) }
+    var strideChoice by remember { mutableIntStateOf(0) }
+    var error by remember { mutableStateOf<String?>(null) }
 
-    DisposableEffect(Unit) { onDispose { engine?.close() } }
+    val state by SwapState.state.collectAsStateWithLifecycle()
+
+    val notifPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
 
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) {
@@ -140,56 +162,62 @@ private fun Screen() {
 
     val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) {
-            videoUri = uri
             error = null
-            scope.launch { videoThumb = loadVideoThumb(context, uri) }
+            videoUri = uri
+            scope.launch {
+                videoThumb = loadVideoThumb(context, uri)
+                videoMs = videoDuration(context, uri)
+            }
         }
     }
 
     fun start() {
         val video = videoUri ?: return
+        val bmp = sourceBitmap ?: return
+
         error = null
-        phase = Phase.Working
-        progress = 0f
-        status = "Preparing…"
+        SwapState.reset()
 
-        job = scope.launch {
-            try {
-                status = "Loading AI models…"
-                val eng = engine ?: withContext(Dispatchers.IO) {
-                    FaceEngine(modelsDir).also { it.load() }
-                }.also { engine = it }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
 
-                val source = sourceBitmap
-                    ?: throw IllegalStateException("Pick a face photo first.")
-
-                status = "Reading your face…"
-                eng.prepareSource(source)
-
-                status = "Swapping faces…"
-                val output = File(context.cacheDir, "faceswap_${System.currentTimeMillis()}.mp4")
-
-                val swapper = VideoFaceSwapper(context, eng)
-                swapper.process(video, output, maxWidth, swapAll, colorMatch) { p, frame ->
-                    progress = p
-                    status = "Frame $frame · ${(p * 100).toInt()}%"
-                }
-
-                status = "Saving to gallery…"
-                val saved = GallerySaver.save(context, output)
-                output.delete()
-
-                resultUri = saved
-                resultThumb = loadVideoThumb(context, saved)
-                phase = Phase.Done
-                progress = 1f
-                status = "Saved to Movies/FaceSwap"
-            } catch (e: Throwable) {
-                error = e.message ?: "Something went wrong"
-                phase = Phase.Idle
+        scope.launch {
+            val path = withContext(Dispatchers.IO) {
+                val f = File(context.filesDir, "source.jpg")
+                f.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+                f.absolutePath
             }
+
+            val stride = when (strideChoice) {
+                1 -> 1
+                2 -> 2
+                3 -> 3
+                else -> when {
+                    videoMs > 40L * 60_000 -> 3
+                    videoMs > 12L * 60_000 -> 2
+                    else -> 1
+                }
+            }
+
+            val intent = Intent(context, SwapService::class.java).apply {
+                action = SwapService.ACTION_START
+                putExtra(SwapService.EXTRA_VIDEO, video.toString())
+                putExtra(SwapService.EXTRA_SOURCE, path)
+                putExtra(SwapService.EXTRA_STRIDE, stride)
+                putExtra(SwapService.EXTRA_WIDTH, maxWidth)
+                putExtra(SwapService.EXTRA_ALL, swapAll)
+                putExtra(SwapService.EXTRA_COLOR, colorMatch)
+            }
+            ContextCompat.startForegroundService(context, intent)
         }
     }
+
+    val busy = state.running
+    val done = state.finished
 
     Column(
         Modifier
@@ -230,10 +258,7 @@ private fun Screen() {
                         downloadPct = 0f
                         scope.launch {
                             try {
-                                manager.ensureAll { name, p ->
-                                    downloadPct = p
-                                    status = "Downloading ${if (name.contains("inswapper")) "swap model" else "face encoder"}…"
-                                }
+                                manager.ensureAll { _, p -> downloadPct = p }
                                 ready = true
                             } catch (e: Throwable) {
                                 error = e.message ?: "Download failed"
@@ -283,6 +308,9 @@ private fun Screen() {
         Card(colors = CardDefaults.cardColors(containerColor = Panel), modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(14.dp)) {
                 Text("2 · Video to swap", fontWeight = FontWeight.SemiBold, color = Color.White)
+                if (videoMs > 0) {
+                    Text(formatDuration(videoMs), fontSize = 12.sp, color = Color(0xFF9AA6BF))
+                }
                 Spacer(Modifier.height(10.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     val thumb = videoThumb
@@ -303,6 +331,14 @@ private fun Screen() {
                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
                         )
                     }) { Text(if (thumb == null) "Choose video" else "Change") }
+                }
+                if (videoMs > 30L * 60_000) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "Long clip: several hours of processing. Use a charger.",
+                        fontSize = 12.sp,
+                        color = Color(0xFFFFC46B)
+                    )
                 }
             }
         }
@@ -333,7 +369,7 @@ private fun Screen() {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        if (maxWidth >= 1920) "Resolution: full" else "Resolution: ${maxWidth}p-ish",
+                        if (maxWidth >= 1920) "Resolution: 1080p" else "Resolution: 720p",
                         color = Color.White,
                         fontSize = 14.sp
                     )
@@ -342,87 +378,94 @@ private fun Screen() {
                         TextButton(onClick = { maxWidth = 1920 }) { Text("1080") }
                     }
                 }
-            }
-        }
-
-        Spacer(Modifier.height(18.dp))
-        val busy = phase == Phase.Working
-        Button(
-            onClick = { start() },
-            enabled = ready && sourceBitmap != null && videoUri != null && !busy,
-            modifier = Modifier.fillMaxWidth().height(52.dp)
-        ) {
-            if (busy) {
-                CircularProgressIndicator(
-                    modifier = Modifier.width(20.dp).height(20.dp),
-                    color = Color.White,
-                    strokeWidth = 2.dp
-                )
-                Spacer(Modifier.width(10.dp))
-                Text("Working…")
-            } else {
-                Text("Swap faces", fontWeight = FontWeight.Bold)
-            }
-        }
-
-        if (busy) {
-            Spacer(Modifier.height(12.dp))
-            LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
-            Text(status, fontSize = 12.sp, color = Color(0xFF9AA6BF), modifier = Modifier.padding(top = 6.dp))
-            TextButton(onClick = {
-                job?.cancel()
-                phase = Phase.Idle
-            }) { Text("Cancel") }
-        }
-
-        if (phase == Phase.Done) {
-            Spacer(Modifier.height(14.dp))
-            Card(colors = CardDefaults.cardColors(containerColor = Panel), modifier = Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(14.dp)) {
-                    Text("Done", fontWeight = FontWeight.SemiBold, color = Color(0xFF6EE7A8))
-                    Text("Saved to Movies/FaceSwap in your gallery.", fontSize = 12.sp, color = Color(0xFF9AA6BF))
-                    resultThumb?.let {
-                        Spacer(Modifier.height(10.dp))
-                        Image(
-                            bitmap = it.asImageBitmap(),
-                            contentDescription = null,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxWidth().height(160.dp).clip(RoundedCornerShape(10.dp))
-                        )
-                    }
-                    Spacer(Modifier.height(10.dp))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        when (strideChoice) {
+                            1 -> "Frames: every one"
+                            2 -> "Frames: every 2nd"
+                            3 -> "Frames: every 3rd"
+                            else -> "Frames: auto"
+                        },
+                        color = Color.White,
+                        fontSize = 14.sp
+                    )
                     Row {
-                        Button(onClick = {
-                            val uri = resultUri ?: return@Button
-                            val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-                                type = "video/mp4"
-                                putExtra(android.content.Intent.EXTRA_STREAM, uri)
-                                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            context.startActivity(
-                                android.content.Intent.createChooser(intent, "Share video")
-                            )
-                        }) { Text("Share") }
-                        Spacer(Modifier.width(10.dp))
-                        OutlinedButton(onClick = {
-                            phase = Phase.Idle
-                            resultUri = null
-                            resultThumb = null
-                        }) { Text("New swap") }
+                        TextButton(onClick = { strideChoice = 0 }) { Text("Auto") }
+                        TextButton(onClick = { strideChoice = 2 }) { Text("2") }
+                        TextButton(onClick = { strideChoice = 3 }) { Text("3") }
                     }
                 }
             }
         }
 
-        error?.let {
+        Spacer(Modifier.height(18.dp))
+        Button(
+            onClick = { start() },
+            enabled = ready && sourceBitmap != null && videoUri != null && !busy,
+            modifier = Modifier.fillMaxWidth().height(52.dp)
+        ) {
+            Text(if (busy) "Working…" else "Swap faces", fontWeight = FontWeight.Bold)
+        }
+
+        if (busy) {
+            Spacer(Modifier.height(12.dp))
+            LinearProgressIndicator(progress = { state.progress }, modifier = Modifier.fillMaxWidth())
+            Text(
+                "${state.status} · ${if (state.etaSeconds > 0) "${state.etaSeconds / 60} min left" else "estimating…"}",
+                fontSize = 12.sp,
+                color = Color(0xFF9AA6BF),
+                modifier = Modifier.padding(top = 6.dp)
+            )
+            Text(
+                "You can leave the app — it keeps running from the notification.",
+                fontSize = 11.sp,
+                color = Color(0xFF6B7791)
+            )
+            TextButton(onClick = {
+                context.startService(
+                    Intent(context, SwapService::class.java).setAction(SwapService.ACTION_CANCEL)
+                )
+            }) { Text("Cancel") }
+        }
+
+        if (done) {
+            Spacer(Modifier.height(14.dp))
+            Card(colors = CardDefaults.cardColors(containerColor = Panel), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp)) {
+                    Text("Done", fontWeight = FontWeight.SemiBold, color = Color(0xFF6EE7A8))
+                    Text("Saved to Movies/FaceSwap.", fontSize = 12.sp, color = Color(0xFF9AA6BF))
+                    Spacer(Modifier.height(10.dp))
+                    Row {
+                        Button(onClick = {
+                            val uri = state.outputUri ?: return@Button
+                            val intent = Intent(Intent.ACTION_SEND).apply {
+                                type = "video/mp4"
+                                putExtra(Intent.EXTRA_STREAM, Uri.parse(uri))
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            context.startActivity(Intent.createChooser(intent, "Share video"))
+                        }) { Text("Share") }
+                        Spacer(Modifier.width(10.dp))
+                        OutlinedButton(onClick = { SwapState.reset() }) { Text("New swap") }
+                    }
+                }
+            }
+        }
+
+        val shown = error ?: state.error
+        if (shown != null) {
             Spacer(Modifier.height(12.dp))
             Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF3A1A22))) {
-                Text(it, color = Color(0xFFFF9AA8), modifier = Modifier.padding(12.dp), fontSize = 13.sp)
+                Text(shown, color = Color(0xFFFF9AA8), modifier = Modifier.padding(12.dp), fontSize = 13.sp)
             }
         }
 
         Text(
-            "Processing runs at roughly 1/3 realtime. Keep the app open and the screen on.",
+            "1 hour of video ≈ 2–5 hours of processing. Charger on, screen off is fine.",
             fontSize = 11.sp,
             color = Color(0xFF6B7791),
             modifier = Modifier.padding(top = 18.dp, bottom = 8.dp)
